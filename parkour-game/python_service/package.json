@@ -1,0 +1,9 @@
+{
+  "name": "parkour-python-service",
+  "version": "1.0.0",
+  "description": "Python speech recognition service for parkour game",
+  "scripts": {
+    "start": "python speech_service.py"
+  },
+  "dependencies": []
+}

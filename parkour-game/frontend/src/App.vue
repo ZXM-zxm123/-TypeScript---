@@ -2,6 +2,7 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import GameCanvas from './components/GameCanvas.vue'
 import { useWebSocket } from './composables/useWebSocket'
+import { useBrowserSpeechRecognition } from './composables/useBrowserSpeechRecognition'
 
 const gameState = ref({
   isRunning: false,
@@ -17,13 +18,29 @@ const showInstructions = ref(false)
 const connectionStatus = ref('disconnected')
 const commandHistory = ref<string[]>([])
 const maxHistory = 5
+const useBrowserSR = ref(true)
+const usePythonService = ref(true)
 
+// 浏览器端语音识别（极低延迟）
+const browserSR = useBrowserSpeechRecognition()
+
+// WebSocket 连接到 Python 服务
 const { isConnected, error, connect, disconnect, onMessage } = useWebSocket('ws://localhost:8080')
 
 let unsubscribe: (() => void) | null = null
 
-const handleGameCommand = (command: string) => {
-  commandHistory.value.unshift(command)
+// 指令防抖和预测
+let lastCommandTime = 0
+const DEBOUNCE_MS = 150  // 防抖时间 150ms
+
+// 命令优先级：浏览器识别 > Python 服务
+const commandPriority: Record<string, number> = {
+  'browser': 100,
+  'python': 50
+}
+
+const handleGameCommand = (command: string, source = 'unknown') => {
+  commandHistory.value.unshift(`${source}: ${command}`)
   if (commandHistory.value.length > maxHistory) {
     commandHistory.value.pop()
   }
@@ -36,11 +53,16 @@ const handleStateChange = (state: typeof gameState.value) => {
 const startGame = () => {
   const event = new CustomEvent('game-start')
   window.dispatchEvent(event)
+  if (useBrowserSR.value && browserSR.isSupported) {
+    browserSR.start()
+  }
 }
 
 const connectService = () => {
-  connect()
-  connectionStatus.value = 'connecting'
+  if (usePythonService.value) {
+    connect()
+    connectionStatus.value = 'connecting'
+  }
 }
 
 const handleKeydown = (e: KeyboardEvent) => {
@@ -49,27 +71,88 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 }
 
+const handleVoiceCommandEvent = (event: CustomEvent) => {
+  const now = Date.now()
+  const { command, text, isPartial, source, timestamp } = event.detail
+  
+  // 防抖
+  if (now - lastCommandTime < DEBOUNCE_MS) {
+    return
+  }
+  
+  // 优先处理浏览器端的完整命令
+  if (source === 'browser') {
+    lastCommandTime = now
+    handleGameCommand(text, '浏览器')
+    
+    // 发送指令给游戏
+    const gameEvent = new CustomEvent('voice-command', {
+      detail: { command: text }
+    })
+    window.dispatchEvent(gameEvent)
+  } else if (source !== 'browser' && usePythonService.value) {
+    lastCommandTime = now
+    handleGameCommand(text, 'Python')
+    
+    const gameEvent = new CustomEvent('voice-command', {
+      detail: { command: text }
+    })
+    window.dispatchEvent(gameEvent)
+  }
+}
+
+const toggleBrowserSR = () => {
+  useBrowserSR.value = !useBrowserSR.value
+  if (useBrowserSR.value && browserSR.isSupported && gameState.value.isRunning) {
+    browserSR.start()
+  } else if (!useBrowserSR.value) {
+    browserSR.stop()
+  }
+}
+
+const togglePythonService = () => {
+  usePythonService.value = !usePythonService.value
+  if (usePythonService.value) {
+    connect()
+  } else {
+    disconnect()
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
+  window.addEventListener('voice-command', handleVoiceCommandEvent as EventListener)
 
   unsubscribe = onMessage((message) => {
     try {
       const data = JSON.parse(message)
-      if (data.type === 'command' && data.text) {
-        handleGameCommand(data.text)
+      if (data.type === 'command' && data.text && usePythonService.value) {
         const event = new CustomEvent('voice-command', {
-          detail: { command: data.text }
+          detail: {
+            command: data.action || data.text,
+            text: data.text,
+            isPartial: !data.is_final,
+            source: 'python',
+            timestamp: data.timestamp
+          }
         })
         window.dispatchEvent(event)
       } else if (data.type === 'status') {
         connectionStatus.value = data.connected ? 'connected' : 'disconnected'
       }
     } catch {
-      handleGameCommand(message)
-      const event = new CustomEvent('voice-command', {
-        detail: { command: message }
-      })
-      window.dispatchEvent(event)
+      if (usePythonService.value) {
+        const event = new CustomEvent('voice-command', {
+          detail: {
+            command: message,
+            text: message,
+            isPartial: false,
+            source: 'python',
+            timestamp: Date.now()
+          }
+        })
+        window.dispatchEvent(event)
+      }
     }
   })
 
@@ -78,10 +161,12 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
+  window.removeEventListener('voice-command', handleVoiceCommandEvent as EventListener)
   if (unsubscribe) {
     unsubscribe()
   }
   disconnect()
+  browserSR.stop()
 })
 </script>
 
@@ -89,9 +174,15 @@ onUnmounted(() => {
   <div class="game-container">
     <header class="game-header">
       <h1>🎮 语音跑酷</h1>
-      <div class="connection-status" :class="connectionStatus">
-        <span class="status-dot"></span>
-        <span>{{ connectionStatus === 'connected' ? '已连接' : connectionStatus === 'connecting' ? '连接中...' : '未连接' }}</span>
+      <div class="status-container">
+        <div class="connection-status" :class="connectionStatus">
+          <span class="status-dot"></span>
+          <span>{{ connectionStatus === 'connected' ? 'Python: 已连接' : connectionStatus === 'connecting' ? 'Python: 连接中...' : 'Python: 未连接' }}</span>
+        </div>
+        <div class="connection-status" :class="browserSR.isSupported && browserSR.isListening ? 'connected' : 'disconnected'">
+          <span class="status-dot"></span>
+          <span>{{ browserSR.isSupported ? (browserSR.isListening ? '浏览器: 正在监听' : '浏览器: 可用') : '浏览器: 不支持' }}</span>
+        </div>
       </div>
     </header>
 
@@ -108,6 +199,23 @@ onUnmounted(() => {
         @click="startGame"
       >
         开始游戏
+      </button>
+
+      <button
+        class="toggle-btn"
+        :class="{ active: useBrowserSR }"
+        @click="toggleBrowserSR"
+        :disabled="!browserSR.isSupported"
+      >
+        浏览器SR {{ useBrowserSR ? '✓' : '✗' }}
+      </button>
+
+      <button
+        class="toggle-btn"
+        :class="{ active: usePythonService }"
+        @click="togglePythonService"
+      >
+        Python服务 {{ usePythonService ? '✓' : '✗' }}
       </button>
 
       <button
@@ -189,12 +297,20 @@ onUnmounted(() => {
   align-items: center;
   width: 100%;
   padding: 0 10px;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .game-header h1 {
   color: #4ecdc4;
   font-size: 32px;
   text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.3);
+}
+
+.status-container {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .connection-status {
@@ -237,6 +353,8 @@ onUnmounted(() => {
 .game-controls {
   display: flex;
   gap: 15px;
+  flex-wrap: wrap;
+  justify-content: center;
 }
 
 .start-btn {
@@ -255,6 +373,33 @@ onUnmounted(() => {
 .start-btn:hover {
   transform: translateY(-2px);
   box-shadow: 0 6px 20px rgba(102, 126, 234, 0.6);
+}
+
+.toggle-btn {
+  padding: 12px 20px;
+  font-size: 14px;
+  color: #aaa;
+  background: transparent;
+  border: 2px solid #555;
+  border-radius: 20px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.toggle-btn:hover:not(:disabled) {
+  border-color: #777;
+  color: #ccc;
+}
+
+.toggle-btn.active {
+  border-color: #2ecc71;
+  color: #2ecc71;
+  background: rgba(46, 204, 113, 0.1);
+}
+
+.toggle-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .instruction-btn {

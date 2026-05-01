@@ -1,18 +1,16 @@
 const WebSocket = require('ws')
 
-const PORT = 8080
-const PYTHON_WS_URL = 'ws://localhost:8081'
+const FRONTEND_PORT = 8080
+const PYTHON_PORT = 8081
 
-const wss = new WebSocket.Server({ port: PORT })
+// 前端连接的服务器
+const frontendWss = new WebSocket.Server({ port: FRONTEND_PORT })
 
-let pythonWs = null
+// Python 连接的服务器
+const pythonWss = new WebSocket.Server({ port: PYTHON_PORT })
+
 const gameClients = new Set()
-
-function forwardToPython(data) {
-  if (pythonWs && pythonWs.readyState === WebSocket.OPEN) {
-    pythonWs.send(JSON.stringify(data))
-  }
-}
+let pythonClient = null
 
 function broadcastToGameClients(data) {
   const message = JSON.stringify(data)
@@ -23,45 +21,28 @@ function broadcastToGameClients(data) {
   })
 }
 
-function connectToPython() {
-  pythonWs = new WebSocket(PYTHON_WS_URL)
-
-  pythonWs.on('open', () => {
-    console.log('Connected to Python speech service')
-    broadcastToGameClients({ type: 'status', connected: true })
-  })
-
-  pythonWs.on('message', (data) => {
-    try {
-      const message = JSON.parse(data.toString())
-      broadcastToGameClients(message)
-    } catch {
-      broadcastToGameClients({ type: 'command', text: data.toString() })
-    }
-  })
-
-  pythonWs.on('close', () => {
-    console.log('Disconnected from Python speech service, reconnecting...')
-    broadcastToGameClients({ type: 'status', connected: false })
-    setTimeout(connectToPython, 3000)
-  })
-
-  pythonWs.on('error', (err) => {
-    console.error('Python WS error:', err.message)
-  })
+function sendToPython(data) {
+  if (pythonClient && pythonClient.readyState === WebSocket.OPEN) {
+    pythonClient.send(JSON.stringify(data))
+  }
 }
 
-wss.on('connection', (ws) => {
+// 处理前端连接
+frontendWss.on('connection', (ws) => {
   console.log('Game client connected')
   gameClients.add(ws)
 
-  ws.send(JSON.stringify({ type: 'status', connected: !!pythonWs && pythonWs.readyState === WebSocket.OPEN }))
+  // 发送连接状态
+  ws.send(JSON.stringify({
+    type: 'status',
+    connected: !!pythonClient && pythonClient.readyState === WebSocket.OPEN
+  }))
 
   ws.on('message', (data) => {
     try {
       const message = JSON.parse(data.toString())
-      if (message.type === 'game_action') {
-        forwardToPython({ type: 'game_action', action: message.action, timestamp: Date.now() })
+      if (message.type === 'debounce_adjust') {
+        sendToPython(message)
       }
     } catch (e) {
       console.error('Invalid message from game client:', e.message)
@@ -79,5 +60,34 @@ wss.on('connection', (ws) => {
   })
 })
 
-console.log(`WebSocket server running on port ${PORT}`)
-connectToPython()
+// 处理 Python 服务连接
+pythonWss.on('connection', (ws) => {
+  console.log('Python speech service connected')
+  pythonClient = ws
+
+  broadcastToGameClients({ type: 'status', connected: true })
+
+  ws.on('message', (data) => {
+    try {
+      const message = JSON.parse(data.toString())
+      broadcastToGameClients(message)
+    } catch {
+      broadcastToGameClients({ type: 'command', text: data.toString() })
+    }
+  })
+
+  ws.on('close', () => {
+    console.log('Python speech service disconnected')
+    pythonClient = null
+    broadcastToGameClients({ type: 'status', connected: false })
+  })
+
+  ws.on('error', (err) => {
+    console.error('Python service error:', err.message)
+    pythonClient = null
+  })
+})
+
+console.log(`WebSocket server ready`)
+console.log(`- Frontend port: ${FRONTEND_PORT}`)
+console.log(`- Python service port: ${PYTHON_PORT}`)
